@@ -1,0 +1,232 @@
+// mgrep — a grep-lite in pure Mere: regex over files, directories
+// (recursive), or stdin, printing grep -n style `path:lineno:line`.
+//
+// The regex engine is the backtracking CPS matcher from examples/regex.mere:
+// literals, `.`, `*` `+` `?`, `[...]` classes (ranges, negation), `^` `$`,
+// `|`, `(...)`, and \d \w \s escapes.
+//
+// Capability notes (what this tool surfaces about the language):
+//   - directory detection has no `is_dir`; it is done by try_or over
+//     list_dir (an exception-driven filesystem predicate).
+//   - files stream one line at a time via file_open / file_read_line /
+//     file_close (added for this tool, v0.1.59) — the earlier whole-file
+//     read_file + str_split version peaked at 13x the file size in RSS.
+//     stdin mode streams via read_line (its EOF sentinel is "", which is
+//     ambiguous with empty lines; file_read_line returns option instead).
+//
+// Usage: mgrep <pattern> [path ...]      (no paths: read stdin)
+
+// ==== regex core (examples/regex.mere) ===================================
+type rx =
+  | RChar of int
+  | RAny
+  | RClass of bool * (int * int) list
+  | RStar of rx
+  | RPlus of rx
+  | ROpt of rx
+  | RSeq of rx * rx
+  | RAlt of rx * rx
+  | RStart
+  | REnd
+  | REmpty;
+
+let p_peek = fn (pat: str) -> fn pos ->
+  let i = (vec_get pos 0 : int) in
+  if i >= str_len pat then 0 - 1 else ord (char_at pat i);
+let p_next = fn (pat: str) -> fn pos ->
+  let c = p_peek pat pos in
+  let _ = vec_set pos 0 ((vec_get pos 0 : int) + 1) in
+  c;
+
+let esc_node = fn (c: int) ->
+  if c == 100 then RClass (false, Cons ((48, 57), Nil))
+  else if c == 119 then
+    RClass (false, Cons ((48, 57), Cons ((65, 90), Cons ((97, 122),
+            Cons ((95, 95), Nil)))))
+  else if c == 115 then
+    RClass (false, Cons ((32, 32), Cons ((9, 13), Nil)))
+  else RChar c;
+
+let parse_class = fn (pat: str) -> fn pos ->
+  let neg = if p_peek pat pos == 94 then let _ = p_next pat pos in true else false in
+  let rec go = fn ranges ->
+    let c = p_next pat pos in
+    if c < 0 then ranges
+    else if c == 93 then ranges
+    else
+      let c = if c == 92 then p_next pat pos else c in
+      if p_peek pat pos == 45 then
+        let save = (vec_get pos 0 : int) in
+        let _ = p_next pat pos in
+        let hi = p_peek pat pos in
+        if hi == 93 || hi < 0 then
+          let _ = vec_set pos 0 save in
+          go (Cons ((c, c), ranges))
+        else
+          let hi = p_next pat pos in
+          let hi = if hi == 92 then p_next pat pos else hi in
+          go (Cons ((c, hi), ranges))
+      else go (Cons ((c, c), ranges)) in
+  RClass (neg, go Nil);
+
+let rec parse_alt = fn (pat: str) -> fn pos ->
+  let l = parse_seq pat pos in
+  if p_peek pat pos == 124 then
+    let _ = p_next pat pos in
+    RAlt (l, parse_alt pat pos)
+  else l
+and parse_seq = fn (pat: str) -> fn pos ->
+  let c = p_peek pat pos in
+  if c < 0 || c == 124 || c == 41 then REmpty
+  else
+    let a = parse_rep pat pos in
+    let rest = parse_seq pat pos in
+    (match rest with REmpty -> a | _ -> RSeq (a, rest))
+and parse_rep = fn (pat: str) -> fn pos ->
+  let a = parse_atom pat pos in
+  let c = p_peek pat pos in
+  if c == 42 then let _ = p_next pat pos in RStar a
+  else if c == 43 then let _ = p_next pat pos in RPlus a
+  else if c == 63 then let _ = p_next pat pos in ROpt a
+  else a
+and parse_atom = fn (pat: str) -> fn pos ->
+  let c = p_next pat pos in
+  if c == 46 then RAny
+  else if c == 94 then RStart
+  else if c == 36 then REnd
+  else if c == 91 then parse_class pat pos
+  else if c == 40 then
+    let inner = parse_alt pat pos in
+    let _ = p_next pat pos in
+    inner
+  else if c == 92 then esc_node (p_next pat pos)
+  else RChar c;
+
+let rx_compile = fn (pat: str) ->
+  let pos = vec_new () in
+  let _ = vec_push pos 0 in
+  parse_alt pat pos;
+
+let class_hit = fn (neg: bool) -> fn ranges -> fn (c: int) ->
+  let rec go = fn l ->
+    match l with
+    | Nil -> false
+    | Cons ((lo, hi), t) -> if c >= lo && c <= hi then true else go t in
+  let hit = go ranges in
+  if neg then (if hit then false else true) else hit;
+
+let rec m = fn node -> fn (s: str) -> fn (i: int) -> fn k ->
+  match node with
+  | REmpty -> k i
+  | RChar c ->
+    if i < str_len s && ord (char_at s i) == c then k (i + 1) else false
+  | RAny ->
+    if i < str_len s then k (i + 1) else false
+  | RClass (neg, ranges) ->
+    if i < str_len s && class_hit neg ranges (ord (char_at s i))
+    then k (i + 1) else false
+  | RStart -> if i == 0 then k i else false
+  | REnd -> if i == str_len s then k i else false
+  | RSeq (a, b) -> m a s i (fn (j: int) -> m b s j k)
+  | RAlt (a, b) -> if m a s i k then true else m b s i k
+  | ROpt a -> if m a s i k then true else k i
+  | RPlus a -> m a s i (fn (j: int) -> m_star a s j k)
+  | RStar a -> m_star a s i k
+and m_star = fn a -> fn (s: str) -> fn (i: int) -> fn k ->
+  if m a s i (fn (j: int) -> if j > i then m_star a s j k else false)
+  then true
+  else k i;
+
+// Search-position prefilters. The CPS matcher allocates its continuation
+// closure on RSeq ENTRY — before the first character is even tested — and
+// the region never frees, so a naive scan of every position costs ~20
+// bytes of arena per scanned byte (measured: 2.0 GB to grep a 94 MB file
+// for a two-char literal). Skipping to positions where the first literal
+// byte matches (what real greps do with memchr), and trying only i=0 for
+// ^-anchored patterns, collapses that churn to the match candidates.
+let rec first_byte = fn node ->
+  match node with
+  | RChar c -> c
+  | RSeq (a, _) -> first_byte a
+  | _ -> 0 - 1;
+let is_anchored = fn node ->
+  match node with
+  | RStart -> true
+  | RSeq (RStart, _) -> true
+  | _ -> false;
+
+let rx_match = fn node -> fn (s: str) ->
+  let accept = fn (j: int) -> let _ = j in true in
+  if is_anchored node then m node s 0 accept
+  else
+    let fb = first_byte node in
+    let n = str_len s in
+    if fb >= 0 then
+      let rec fromc = fn (i: int) ->
+        if i >= n then false
+        else if ord (char_at s i) == fb && m node s i accept then true
+        else fromc (i + 1) in
+      fromc 0
+    else
+      let rec from = fn (i: int) ->
+        if m node s i accept then true
+        else if i >= n then false
+        else from (i + 1) in
+      from 0;
+
+// ==== grep ================================================================
+let is_dir = fn (p: str) ->
+  try_or (fn u -> let _ = list_dir p in true) false;
+
+// stream one line at a time (v0.1.59 file_open / file_read_line) — the
+// whole-file read_file + str_split version peaked at 13x the file size.
+let grep_file = fn node -> fn (path: str) ->
+  let f = file_open path in
+  let rec go = fn (n: int) -> fn (hits: int) ->
+    match file_read_line f with
+    | None -> hits
+    | Some line ->
+      let hit = rx_match node line in
+      let _ = if hit then print (path ++ ":" ++ str_of_int n ++ ":" ++ line)
+              else () in
+      go (n + 1) (if hit then hits + 1 else hits) in
+  let hits = go 1 0 in
+  let _ = file_close f in
+  hits;
+
+let rec walk = fn node -> fn (path: str) ->
+  if is_dir path then
+    let rec go = fn l -> fn (hits: int) ->
+      match l with
+      | Nil -> hits
+      | Cons (e, t) -> go t (hits + walk node (path ++ "/" ++ e)) in
+    go (list_dir path) 0
+  else grep_file node path;
+
+// stdin mode: streaming via read_line ("" = EOF, so empty lines end input)
+let grep_stdin = fn node ->
+  let rec go = fn (n: int) -> fn (hits: int) ->
+    let line = read_line () in
+    if str_len line == 0 then hits
+    else
+      let hit = rx_match node line in
+      let _ = if hit then print line else () in
+      go (n + 1) (if hit then hits + 1 else hits) in
+  go 1 0;
+
+let main_cli = fn () ->
+  match args () with
+  | Nil -> let _ = print "usage: mgrep <pattern> [path ...]" in 2
+  | Cons (pat, paths) ->
+    let node = rx_compile pat in
+    let hits =
+      match paths with
+      | Nil -> grep_stdin node
+      | _ ->
+        let rec go = fn l -> fn (h: int) ->
+          match l with
+          | Nil -> h
+          | Cons (p, t) -> go t (h + walk node p) in
+        go paths 0 in
+    if hits > 0 then 0 else 1 in
+exit (main_cli ())

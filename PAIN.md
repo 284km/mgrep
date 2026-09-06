@@ -34,6 +34,37 @@ known strings-lifetime hole (strings cannot be region-scoped), and mgrep
 gives it its cleanest forcing number yet: a streaming line processor
 should run in O(longest line), and today it runs in O(file).
 
+## P4 — the SIMD ops only speak `bytes`, and a line tool holds `str`
+
+`u8x16_first_true` (mere v0.1.435) made a literal prefilter worth writing:
+one vector compare per 16 bytes, and the lane that matched comes back as an
+index instead of costing sixteen scalar loads. `rx_match` uses it now.
+
+But `u8x16_load` reads `bytes` and a line is a `str`, so the line is copied
+once per call to cross the boundary — **paid per line whether or not the
+line contains a candidate**. Measured over 81 MB with a pattern that never
+matches, best of three:
+
+| corpus | scalar prefilter | u8x16 prefilter |
+|---|---|---|
+| 80-character lines | 0.15 s | 0.09 s |
+| 8000-character lines | 0.11 s | 0.04 s |
+
+Same bytes, same work, a hundredth as many `bytes_of_str` calls in the
+second row — and nearly twice the speedup. **The copy is eating about 40%
+of the available win at ordinary line lengths.**
+
+An 8 MB corpus showed no difference at all between the two prefilters; the
+whole effect was inside the timer's resolution. The number that mattered
+only appeared at ten times the input.
+
+Upstream candidates, in the order they seem worth having: a `str`-taking
+load (`str` is a length-prefixed byte buffer, so the load is the same
+instruction), or a `bytes_of_str` that does not copy. Neither is obviously
+right — the first adds a twin for every byte-taking SIMD op, the second
+needs a lifetime story — which is why this is written down rather than
+patched.
+
 ## Small papercuts
 
 - No `is_dir`: directory detection is `try_or` over `list_dir` — an

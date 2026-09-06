@@ -46,3 +46,16 @@ The first row forced the streaming file API into the language. The
 second is why the prefilters exist. The third row is the honest
 remainder — a clean forcing case for region-scoped strings, written up
 in PAIN.md.
+
+## Verifying
+
+```sh
+sh verify.sh <tree>      # six patterns, compared against `grep -rnE`
+```
+
+grep(1) is the right oracle here: the tool exists to be a grep, so agreeing
+with grep is the specification. The patterns reach different parts of the
+engine — a literal, a class, an alternation, an anchor, a star — and one that
+matches nothing, because a search that finds nothing is a different path from
+one that finds something. The check fails if *every* pattern comes back empty,
+since two empty files compare equal.

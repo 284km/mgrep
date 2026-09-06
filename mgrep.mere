@@ -162,11 +162,31 @@ let rx_match = fn node -> fn (s: str) ->
     let fb = first_byte node in
     let n = str_len s in
     if fb >= 0 then
-      let rec fromc = fn (i: int) ->
-        if i >= n then false
-        else if ord (char_at s i) == fb && m node s i accept then true
-        else fromc (i + 1) in
-      fromc 0
+      // Literal prefilter. `u8x16_first_true` (mere v0.1.435) gives the lane
+      // that matched, so a candidate costs one vector compare instead of
+      // sixteen byte loads. The scalar loop is kept for the tail and for
+      // lines shorter than a block.
+      //
+      // `u8x16_load` reads `bytes` and a line is a `str`, so the line is
+      // copied once per call to cross that boundary. That copy is the price
+      // of the boundary and it is measured in PAIN.md: on a line-oriented
+      // tool it is paid per line whether or not the line contains a
+      // candidate.
+      let nv = u8x16_splat fb in
+      let bs = bytes_of_str s in
+      let rec scan = fn (i: int) ->
+        if i + 16 > n then
+          let rec tail = fn (k: int) ->
+            if k >= n then false
+            else if ord (char_at s k) == fb && m node s k accept then true
+            else tail (k + 1) in
+          tail i
+        else
+          let hit = u8x16_first_true (u8x16_eq (u8x16_load bs i) nv) in
+          if hit < 0 then scan (i + 16)
+          else if m node s (i + hit) accept then true
+          else scan (i + hit + 1) in
+      scan 0
     else
       let rec from = fn (i: int) ->
         if m node s i accept then true

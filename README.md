@@ -2,7 +2,12 @@
 
 A grep written in [Mere](https://merelang.org/), in pure Mere with no
 external libraries: a backtracking regex engine, recursive directory
-walking, and streaming per-line file input. Output is `grep -n` style
+walking, and streaming per-line file input.
+
+Needs **mere v0.1.435 or newer** — the literal prefilter uses
+`u8x16_first_true`, and an older compiler reports it as an unbound
+variable. The C backend is the one to build with; the RISC-V backends
+refuse the SIMD op by name. Output is `grep -n` style
 `path:lineno:line`, and on real trees it is line-for-line identical to
 `grep -rn`.
 
